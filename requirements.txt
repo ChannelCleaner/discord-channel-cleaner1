@@ -1,2 +1,4 @@
-discord.py
-apscheduler
+discord.py>=2.4,<3
+aiohttp>=3.10,<4
+asyncpg>=0.29,<1
+tzdata
