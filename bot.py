@@ -88,6 +88,9 @@ class Confirm(discord.ui.View):
         async with lock:
             if self.is_finished():
                 return await message(interaction, "This confirmation has already been handled.")
+            if await store.is_protected(self.job["guild_id"], self.job["channel_id"]):
+                self.stop()
+                return await interaction.response.edit_message(content="This channel is protected. No deletion was scheduled.", view=None)
             await store.add(self.job)
             self.stop()
         await interaction.response.edit_message(
@@ -106,6 +109,8 @@ class Confirm(discord.ui.View):
 async def preview(interaction, channel, job):
     if not await target_ok(interaction, channel):
         return await message(interaction, "Administrator access and bot Manage Channels permission are required.")
+    if await store.is_protected(interaction.guild_id, channel.id):
+        return await message(interaction, "This channel is protected from ChannelCleaner deletions.")
     await interaction.response.send_message(
         f"**Confirm permanent channel deletion**\nChannel: {channel.mention}\nFirst scheduled attempt: <t:{job['due']}:F>\nTime zone: {job['zone']}\n"
         "A deleted channel cannot be restored by this bot. Confirm within 60 seconds.",
@@ -173,6 +178,48 @@ async def cancel_delete_job(interaction: discord.Interaction, job_id: str):
         await store.delete(job_id, interaction.guild_id)
     await message(interaction, f"Cancelled `{job_id}`.")
 
+@bot.tree.command(name="protect_channel", description="Protect a text channel and cancel its pending deletion jobs.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def protect_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not authorized(interaction) or channel.guild.id != interaction.guild_id:
+        return await message(interaction, "Administrator access in this server is required.")
+    await interaction.response.defer(ephemeral=True)
+    async with lock:
+        await store.protect(interaction.guild_id, channel.id)
+    await message(interaction, f"🔒 {channel.mention} is protected from ChannelCleaner. All its pending deletion jobs were cancelled.")
+
+@bot.tree.command(name="unprotect_channel", description="Allow future deletion schedules for a protected text channel.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def unprotect_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not authorized(interaction) or channel.guild.id != interaction.guild_id:
+        return await message(interaction, "Administrator access in this server is required.")
+    await interaction.response.defer(ephemeral=True)
+    async with lock:
+        await store.unprotect(interaction.guild_id, channel.id)
+    await message(interaction, f"🔓 {channel.mention} is no longer protected. Cancelled jobs will not be restored.")
+
+@bot.tree.command(name="list_protected_channels", description="List text channels protected in this server.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def list_protected_channels(interaction: discord.Interaction):
+    if not authorized(interaction):
+        return await message(interaction, "Administrator access is required.")
+    await interaction.response.defer(ephemeral=True)
+    rows = await store.list_protected(interaction.guild_id)
+    if not rows:
+        return await message(interaction, "No protected channels in this server.")
+    chunk = "**Protected channels**\n"
+    for row in rows:
+        line = f"🔒 <#{row['channel_id']}>\n"
+        if len(chunk) + len(line) > 1800:
+            await message(interaction, chunk)
+            chunk = ""
+        chunk += line
+    if chunk:
+        await message(interaction, chunk)
+
 @tasks.loop(seconds=10.0)
 async def process_jobs():
     if not bot.is_ready():
@@ -206,6 +253,11 @@ async def process_jobs():
                         continue
                     if guild.me is None or not channel.permissions_for(guild.me).manage_channels:
                         raise PermissionError("Missing Manage Channels permission")
+                    # Final fail-closed check while holding the same lock used by protection commands.
+                    if await store.is_protected(guild.id, channel.id):
+                        await store.remove_channel(guild.id, channel.id)
+                        log.info("Skipped protected channel; job %s", job["id"])
+                        continue
                     await channel.delete(reason=f"ChannelCleaner scheduled deletion {job['id']}")
                     await store.remove_channel(guild.id, channel.id)
                     log.info("Deleted scheduled channel; job %s", job["id"])
@@ -234,7 +286,7 @@ async def on_guild_remove(guild):
 @bot.event
 async def on_guild_channel_delete(channel):
     async with lock:
-        await store.remove_channel(channel.guild.id, channel.id)
+        await store.forget_channel(channel.guild.id, channel.id)
 
 @bot.event
 async def on_ready():

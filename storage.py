@@ -21,6 +21,10 @@ class Store:
             self.db = sqlite3.connect(os.getenv("SQLITE_PATH", "schedules.sqlite3"))
             self.db.row_factory = sqlite3.Row
         await self.query(SCHEMA)
+        await self.query("""CREATE TABLE IF NOT EXISTS protected_channels (
+            guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
+            PRIMARY KEY (guild_id, channel_id)
+        )""")
         await self.query("CREATE INDEX IF NOT EXISTS jobs_due ON jobs(due)")
         await self.query("CREATE INDEX IF NOT EXISTS jobs_guild ON jobs(guild_id)")
 
@@ -59,6 +63,29 @@ class Store:
 
     async def remove_guild(self, guild_id):
         await self.query("DELETE FROM jobs WHERE guild_id=?", guild_id)
+        await self.query("DELETE FROM protected_channels WHERE guild_id=?", guild_id)
+
+    async def is_protected(self, guild_id, channel_id):
+        rows = await self.query("SELECT channel_id FROM protected_channels WHERE guild_id=? AND channel_id=?", guild_id, channel_id, fetch=True)
+        return bool(rows)
+
+    async def protect(self, guild_id, channel_id):
+        # Record protection first; even if removing schedules fails, execution rechecks.
+        await self.query("INSERT INTO protected_channels (guild_id,channel_id) VALUES (?,?) ON CONFLICT (guild_id,channel_id) DO NOTHING", guild_id, channel_id)
+        await self.remove_channel(guild_id, channel_id)
+
+    async def unprotect(self, guild_id, channel_id):
+        # Never revive schedules that were queued before protection.
+        if await self.is_protected(guild_id, channel_id):
+            await self.remove_channel(guild_id, channel_id)
+            await self.query("DELETE FROM protected_channels WHERE guild_id=? AND channel_id=?", guild_id, channel_id)
+
+    async def list_protected(self, guild_id):
+        return await self.query("SELECT channel_id FROM protected_channels WHERE guild_id=? ORDER BY channel_id", guild_id, fetch=True)
+
+    async def forget_channel(self, guild_id, channel_id):
+        await self.remove_channel(guild_id, channel_id)
+        await self.query("DELETE FROM protected_channels WHERE guild_id=? AND channel_id=?", guild_id, channel_id)
 
     async def advance(self, job_id, guild_id, due):
         await self.query("UPDATE jobs SET due=? WHERE id=? AND guild_id=?", due, job_id, guild_id)
