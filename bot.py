@@ -57,10 +57,15 @@ def authorized(interaction):
     return interaction.guild is not None and interaction.permissions.administrator
 
 async def message(interaction, content):
-    if interaction.response.is_done():
-        await interaction.followup.send(content, ephemeral=True)
-    else:
+    if not interaction.response.is_done():
         await interaction.response.send_message(content, ephemeral=True)
+    elif (interaction.response.type == discord.InteractionResponseType.deferred_channel_message
+          and not interaction.extras.get("response_completed")):
+        # Explicitly replace the pending "thinking" response rather than starting a follow-up.
+        await interaction.edit_original_response(content=content)
+        interaction.extras["response_completed"] = True
+    else:
+        await interaction.followup.send(content, ephemeral=True)
 
 async def target_ok(interaction, channel):
     return (authorized(interaction) and channel.guild.id == interaction.guild_id
@@ -185,8 +190,11 @@ async def protect_channel(interaction: discord.Interaction, channel: discord.Tex
     if not authorized(interaction) or channel.guild.id != interaction.guild_id:
         return await message(interaction, "Administrator access in this server is required.")
     await interaction.response.defer(ephemeral=True)
-    async with lock:
-        await store.protect(interaction.guild_id, channel.id)
+    log.info("protect_channel acknowledged; checking storage")
+    async with asyncio.timeout(25):
+        async with lock:
+            await store.protect(interaction.guild_id, channel.id)
+    log.info("protect_channel storage complete; responding")
     await message(interaction, f"🔒 {channel.mention} is protected from ChannelCleaner. All its pending deletion jobs were cancelled.")
 
 @bot.tree.command(name="unprotect_channel", description="Allow future deletion schedules for a protected text channel.")
@@ -196,8 +204,11 @@ async def unprotect_channel(interaction: discord.Interaction, channel: discord.T
     if not authorized(interaction) or channel.guild.id != interaction.guild_id:
         return await message(interaction, "Administrator access in this server is required.")
     await interaction.response.defer(ephemeral=True)
-    async with lock:
-        await store.unprotect(interaction.guild_id, channel.id)
+    log.info("unprotect_channel acknowledged; checking storage")
+    async with asyncio.timeout(25):
+        async with lock:
+            await store.unprotect(interaction.guild_id, channel.id)
+    log.info("unprotect_channel storage complete; responding")
     await message(interaction, f"🔓 {channel.mention} is no longer protected. Cancelled jobs will not be restored.")
 
 @bot.tree.command(name="list_protected_channels", description="List text channels protected in this server.")
@@ -207,7 +218,9 @@ async def list_protected_channels(interaction: discord.Interaction):
     if not authorized(interaction):
         return await message(interaction, "Administrator access is required.")
     await interaction.response.defer(ephemeral=True)
+    log.info("list_protected_channels acknowledged; checking storage")
     rows = await store.list_protected(interaction.guild_id)
+    log.info("list_protected_channels storage complete; responding")
     if not rows:
         return await message(interaction, "No protected channels in this server.")
     chunk = "**Protected channels**\n"
@@ -294,8 +307,12 @@ async def on_ready():
 
 @bot.tree.error
 async def command_error(interaction, error):
-    log.error("Slash command failed: %s", type(error).__name__)
-    await message(interaction, "Unable to complete the command. Check permissions or try again later.")
+    original = getattr(error, "original", error)
+    log.error("Slash command failed: %s (%s)", interaction.command.name if interaction.command else "unknown", type(original).__name__)
+    if isinstance(original, TimeoutError):
+        await message(interaction, "The request timed out. Check the channel or schedule status before retrying; a change may have partially completed.")
+    else:
+        await message(interaction, "Unable to complete the command. Check permissions or try again later.")
 
 if __name__ == "__main__":
     token = os.getenv("DISCORD_TOKEN")

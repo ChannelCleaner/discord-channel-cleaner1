@@ -1,4 +1,5 @@
 """Schedule storage: local SQLite or PostgreSQL when DATABASE_URL is configured."""
+import asyncio
 import os
 import sqlite3
 
@@ -16,7 +17,7 @@ class Store:
     async def open(self):
         if self.url:
             import asyncpg
-            self.pool = await asyncpg.create_pool(self.url, min_size=1, max_size=3)
+            self.pool = await asyncpg.create_pool(self.url, min_size=1, max_size=3, timeout=15, command_timeout=10)
         else:
             self.db = sqlite3.connect(os.getenv("SQLITE_PATH", "schedules.sqlite3"))
             self.db.row_factory = sqlite3.Row
@@ -32,9 +33,10 @@ class Store:
         if self.pool:
             chunks = sql.split("?")
             sql = chunks[0] + "".join(f"${i}{part}" for i, part in enumerate(chunks[1:], 1))
-            if fetch:
-                return [dict(r) for r in await self.pool.fetch(sql, *args)]
-            await self.pool.execute(sql, *args)
+            async with asyncio.timeout(15):
+                if fetch:
+                    return [dict(r) for r in await self.pool.fetch(sql, *args)]
+                await self.pool.execute(sql, *args)
         else:
             cur = self.db.execute(sql, args)
             if fetch:
